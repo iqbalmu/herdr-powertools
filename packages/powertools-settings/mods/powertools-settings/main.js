@@ -381,7 +381,7 @@ export default class PowerToolsSettings extends View {
         toggle(t, "collect-devcontainers", on ? "Turn off devcontainer usage collection" : "Turn on devcontainer usage collection", on,
           () => setShared(COLLECT_DEVCONTAINERS, shared(COLLECT_DEVCONTAINERS) === false)))]))
       .child(v_flex().w_full().child(heading(t, "Other models"))
-        .child(caption(t, "These rules apply only to Claude Code and Codex. Models from Ollama, LM Studio, DeepSeek or a gateway can count as Other. Agent Usage shows their tokens outside the Claude and Codex limits, with dollars only at a price you give. Auto finds the models an agent has no price for. Choose Other for one served under a Claude or OpenAI name, and Claude or Codex for one of theirs served under another name. OpenCode and Copilot models stay with their own agent. Copilot calls on your own key (BYOK) count as Other, with no price.").pt(0).pb(10))
+        .child(caption(t, "These rules apply only to Claude Code and Codex. Models from Ollama, LM Studio, DeepSeek or a gateway can count as Other. Agent Usage shows their tokens outside the Claude and Codex limits, with dollars only at a price you give. Auto finds the models an agent has no price for. Choose Other for one served under a Claude or OpenAI name, and Claude or Codex for one of theirs served under another name. OpenCode, oh-my-pi, Hermes and Copilot models stay with their own agent. Copilot calls on your own key (BYOK) count as Other, with no price.").pt(0).pb(10))
         .child(card(t, modelRows)))
       .child(v_flex().w_full().child(heading(t, "Patterns"))
         .child(card(t, [

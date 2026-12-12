@@ -180,12 +180,14 @@ function niceStep(most) {
 // The level a week ended at: under 85 spare, 85 to 99 tight, 100 dry.
 const endLevel = (pct) => (pct >= 100 ? "out" : pct >= 85 ? "tight" : "ok");
 const pulse = { from: 0.35, to: 1, period: 1600 };
-// A wrapper can have a generic program key and still report its agent's app name.
+// A wrapper can have a generic program key and still report its agent's app name (or its long
+// name: oh-my-pi's app says "oh-my-pi", which holds neither its id nor its name in full).
 const kindOf = (a) => {
   const key = a?.program?.key;
   if (AGENT_IDS.includes(key)) return key;
   const name = (a?.app ?? "").toLowerCase();
-  return AGENT_IDS.find((id) => name.includes(id)) ?? null;
+  return AGENT_LIST.find(({ id, name: short, long }) =>
+    name.includes(id) || name.includes(short.toLowerCase()) || name.includes(long.toLowerCase()))?.id ?? null;
 };
 // A limit's window: Copilot's month (its view has `month`), else a week.
 const windowOf = (w) => (w?.month ? w.end - w.start : WEEK_MS);

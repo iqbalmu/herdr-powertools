@@ -25,6 +25,10 @@ export const AGENTS = [
     limit: "the quota in its user cache", window: "month", cost: "requests" },
   { id: "opencode", name: "OpenCode", long: "OpenCode", icon: "icons/opencode.svg", tint: true,
     files: "~/.local/share/opencode", cost: "usd" },
+  { id: "omp", name: "oh-my-pi", long: "oh-my-pi", icon: "icons/omp.svg", tint: true,
+    files: "~/.omp/stats.db", cost: "usd" },
+  { id: "hermes", name: "Hermes", long: "Hermes", icon: "icons/hermes.svg", tint: true,
+    files: "~/.hermes/state.db", cost: "usd" },
 ];
 
 export const AGENT_IDS = AGENTS.map((a) => a.id);

@@ -1,5 +1,5 @@
-// collect.mjs: token usage of Claude Code, Codex, GitHub Copilot CLI and OpenCode on this machine, as one
-// JSON document.
+// collect.mjs: token usage of Claude Code, Codex, GitHub Copilot CLI, OpenCode, oh-my-pi and Hermes on
+// this machine, as one JSON document.
 //
 //   node collect.mjs [flags]
 //
@@ -10,8 +10,8 @@
 //   --no-rg         don't use ripgrep even when it is on PATH
 //   --now <ms>      the time to count days from (tests)
 //   --no-devcontainers  skip Docker and show only host usage, without removing container history
-//   --no-claude, --no-codex, --no-copilot, --no-opencode  don't read that agent's files, and leave its history,
-//                   limits and models out of the answer (kept on disk)
+//   --no-claude, --no-codex, --no-copilot, --no-opencode, --no-omp, --no-hermes  don't read that agent's
+//                   files, and leave its history, limits and models out of the answer (kept on disk)
 //   --docker-timeout <ms>  how long docker may take to answer (default 3000; a copy gets 10 times that)
 //   --pretty        indent the JSON
 //   --limits        only Claude's limits (the statusline's file and limits.json) and Copilot's
@@ -173,7 +173,7 @@ const CLAUDE_NEEDLES = ['"usage":{', '"type":"cost-state"', '"type":"ai-title"']
 const CODEX_NEEDLES = ['"type":"session_meta"', '"type":"turn_context"', '"type":"token_count"'];
 const COPILOT_NEEDLES = ['"type":"assistant.message"', '"type":"session.model_change"', '"type":"session.shutdown"', '"type":"session.start"', '"type":"session.resume"', '"type":"session.usage_record"', '"premium_interactions":{'];
 const NEEDLES = { claude: CLAUDE_NEEDLES, codex: CODEX_NEEDLES, copilot: COPILOT_NEEDLES };
-const AGENTS = [...Object.keys(NEEDLES), 'opencode'];
+const AGENTS = [...Object.keys(NEEDLES), 'opencode', 'omp', 'hermes'];
 
 // ---------------------------------------------------------------- arguments
 
@@ -450,12 +450,14 @@ async function nativeSqlite() {
   finally { process.emitWarning = emit; }
 }
 
-async function queryOpenCode(file) {
+// Every usage database is read by this one path, `what` naming it in an error: read-only, and
+// immutable when its WAL is checkpointed and closed. A live WAL is read with its locks.
+async function querySqlite(file, rowsOf, what) {
   const mode = process.env.HERDR_USAGE_SQLITE;
   if (mode === 'none') throw new Error('SQLite unavailable');
   const DatabaseSync = !mode && await nativeSqlite();
   const real = fs.realpathSync(file);
-  const read = target => readSqliteTarget(target, DatabaseSync, mode);
+  const read = target => readSqlite(target, rowsOf, DatabaseSync, mode);
   for (let attempt = 0; attempt < 2; attempt++) {
     const before = fs.statSync(real);
     const target = sqliteTarget(real);
@@ -471,16 +473,20 @@ async function queryOpenCode(file) {
       return rows;
     }
   }
-  throw new Error('OpenCode database changed while reading');
+  throw new Error(`${what} changed while reading`);
 }
 
-function readSqliteTarget(target, DatabaseSync, mode) {
+function queryOpenCode(file) {
+  return querySqlite(file, openCodeRows, 'OpenCode database');
+}
+
+function readSqlite(target, rowsOf, DatabaseSync, mode) {
   if (DatabaseSync) {
     let db;
     try {
       db = new DatabaseSync(target, { readOnly: true, timeout: 1000 });
       db.exec('PRAGMA busy_timeout = 1000');
-      return openCodeRows(sql => db.prepare(sql).all());
+      return rowsOf(sql => db.prepare(sql).all());
     } catch (e) {
       // Older native SQLite builds treat an immutable URI as a literal filename. Let the
       // CLI open the same URI; only an open failure (SQLITE_CANTOPEN) takes this fallback.
@@ -489,7 +495,7 @@ function readSqliteTarget(target, DatabaseSync, mode) {
   }
   const cmd = mode && mode !== 'cli' ? JSON.parse(mode) : ['sqlite3'];
   if (!Array.isArray(cmd) || !cmd.length || !cmd.every(arg => typeof arg === 'string')) throw new Error('Invalid HERDR_USAGE_SQLITE command');
-  return openCodeRows(sql => {
+  return rowsOf(sql => {
     const r = spawnSync(cmd[0], [...cmd.slice(1), '-readonly', '-json', '-cmd', '.timeout 1000', target, sql],
       { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024, windowsHide: true });
     if (r.error) throw r.error;
@@ -632,6 +638,226 @@ async function readOpenCode(file) {
       // At equal times an unsequenced move is already in effect. OpenCode sequences start at zero.
       s.locations = moves.sort((a, b) => a.ts - b.ts || (a.seq ?? -1) - (b.seq ?? -1));
       for (const m of s.messages) m.dir = openCodeDirAt(s, m.ts, m.seq) || '/';
+    }
+    return { sessions, source: { ...source, box: null, files: 1, bytes: stat.size } };
+  } catch (e) {
+    return { source: { ...source, error: firstLine(e.message) } };
+  }
+}
+
+// ---------------------------------------------------------------- oh-my-pi and Hermes, on the host
+//
+// Both keep a database of their own, read as OpenCode's is (querySqlite). oh-my-pi's `messages`
+// has a row a model call, with its model, time (ms), token counters and the cost its catalog
+// gives it, and `agent_type`: the session's own work or a subagent's. The row names its
+// transcript, whose second line has the session's real folder; the database's own `folder` is
+// the lossy one (a `-` for every `/`, the home left out), so it is not used.
+//
+// Hermes' `session_model_usage` has a row per session, model and task (the main loop's task is
+// empty; title, vision, approval and compression calls have their own), with the calls, the
+// token kinds and its own cost. Its replies carry no token counts, so `messages` only places a
+// row's usage on the days the session ran.
+
+function ompFile(home) {
+  return path.join(home, '.omp', 'stats.db');
+}
+
+// The `title` and `session` lines a transcript starts with: its title and its real folder.
+function ompHeader(file) {
+  const out = { title: null, cwd: null };
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch { return out; }
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let read = 0;
+    let pending = [];
+    while (read < 64 * 1024 && (!out.cwd || !out.title)) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      read += n;
+      let s = 0;
+      let nl = buf.indexOf(10);
+      while (nl >= 0 && nl < n) {
+        let text;
+        if (pending.length) { pending.push(buf.subarray(0, nl)); text = Buffer.concat(pending).toString('utf8'); pending = []; }
+        else text = buf.toString('utf8', s, nl);
+        let o;
+        try { o = JSON.parse(text); } catch {}
+        if (o && typeof o === 'object') {
+          if (!out.cwd && typeof o.cwd === 'string' && o.cwd) out.cwd = o.cwd;
+          if (!out.title && o.type === 'title' && typeof o.title === 'string' && o.title) out.title = o.title;
+        }
+        s = nl + 1;
+        nl = buf.indexOf(10, s);
+      }
+      if (s < n) pending.push(Buffer.from(buf.subarray(s, n)));
+    }
+    return out;
+  } catch {
+    return out;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// A transcript's session: .../sessions/<folder>/<session>.jsonl, or a subagent's
+// .../sessions/<folder>/<session>/<name>.jsonl, which belongs to the session its folder names.
+function ompSession(file) {
+  const parts = file.split(/[\\/]/);
+  const i = parts.lastIndexOf('sessions');
+  const tail = i < 0 ? parts.slice(-2) : parts.slice(i + 1);
+  if (tail.length <= 2) return file;
+  return [...(i < 0 ? parts.slice(0, -2) : parts.slice(0, i + 2)), tail[1] + '.jsonl'].join(path.sep);
+}
+
+function ompRows(query) {
+  const tables = new Set(query("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name));
+  if (!tables.has('messages')) return [];
+  const cols = new Set(query("PRAGMA table_info('messages')").map(r => r.name));
+  const col = (name) => cols.has(name) ? name : 'NULL';
+  return query(`SELECT ${col('session_file')} AS session_file, ${col('timestamp')} AS ts,
+                       ${col('model')} AS model, ${col('agent_type')} AS agent_type,
+                       ${col('input_tokens')} AS input_tokens, ${col('output_tokens')} AS output_tokens,
+                       ${col('cache_read_tokens')} AS cache_read_tokens,
+                       ${col('cache_write_tokens')} AS cache_write_tokens, ${col('cost_total')} AS cost_total
+                  FROM messages`);
+}
+
+async function readOmp(file) {
+  const source = { agent: 'omp', where: 'host' };
+  try {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return null;
+    const rows = await querySqlite(file, ompRows, 'oh-my-pi database');
+    const sessions = new Map();
+    const headers = new Map(); // transcript -> its first lines
+    const header = (f) => {
+      if (!headers.has(f)) headers.set(f, ompHeader(f));
+      return headers.get(f);
+    };
+    const num = (n) => Number.isFinite(n) && n > 0 ? n : 0;
+    const text = (v) => typeof v === 'string' && v ? v : null;
+    for (const r of rows) {
+      const transcript = text(r.session_file);
+      // A call with no time or no transcript belongs to no day: left out, as OpenCode's are.
+      if (!Number.isFinite(r.ts) || !transcript) continue;
+      const h = header(transcript);
+      const id = ompSession(transcript);
+      let s = sessions.get(id);
+      if (!s) {
+        const own = header(id);
+        s = { id, parent: null, title: own.title ?? h.title, dir: own.cwd ?? h.cwd, messages: [], models: new Map() };
+        sessions.set(id, s);
+      }
+      const m = {
+        ts: r.ts, model: text(r.model) ?? 'unknown', sub: r.agent_type === 'subagent', count: 1,
+        dir: h.cwd ?? s.dir ?? '/',
+        in: num(r.input_tokens), out: num(r.output_tokens), cr: num(r.cache_read_tokens), cw: num(r.cache_write_tokens),
+        cost: num(r.cost_total) || null,
+      };
+      if (!tokSum(m) && m.cost === null) continue;
+      s.messages.push(m);
+      s.dir ??= m.dir;
+      used(s.models, m, m.cost);
+    }
+    return { sessions, source: { ...source, box: null, files: 1, bytes: stat.size } };
+  } catch (e) {
+    return { source: { ...source, error: firstLine(e.message) } };
+  }
+}
+
+function hermesFile(home) {
+  return path.join(home, '.hermes', 'state.db');
+}
+
+function hermesRows(query) {
+  const tables = new Set(query("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name));
+  if (!tables.has('sessions') || !tables.has('session_model_usage')) return null;
+  const cols = (table) => new Set(query(`PRAGMA table_info('${table}')`).map(r => r.name));
+  const sc = cols('sessions');
+  const mc = tables.has('messages') ? cols('messages') : new Set();
+  const col = (set, name) => set.has(name) ? name : 'NULL';
+  return {
+    sessions: query(`SELECT id, ${col(sc, 'title')} AS title, ${col(sc, 'cwd')} AS cwd,
+                            ${col(sc, 'git_repo_root')} AS repo, ${col(sc, 'parent_session_id')} AS parent
+                       FROM sessions`),
+    usage: query(`SELECT session_id, model, task, api_call_count, input_tokens, output_tokens,
+                         cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                         estimated_cost_usd, actual_cost_usd, first_seen, last_seen
+                    FROM session_model_usage`),
+    // When its replies were, never what they said: no content column is read.
+    replies: mc.has('role') && mc.has('timestamp')
+      ? query("SELECT session_id, timestamp AS ts FROM messages WHERE role = 'assistant'")
+      : [],
+  };
+}
+
+async function readHermes(file) {
+  const source = { agent: 'hermes', where: 'host' };
+  try {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return null;
+    const rows = await querySqlite(file, hermesRows, 'Hermes database');
+    if (!rows) return { source: { ...source, error: 'no sessions or usage table' } };
+    const num = (n) => Number.isFinite(n) && n > 0 ? n : 0;
+    const text = (v) => typeof v === 'string' && v ? v : null;
+    const meta = new Map();
+    for (const r of rows.sessions) meta.set(r.id, { title: text(r.title), dir: text(r.cwd) ?? text(r.repo), parent: text(r.parent) });
+    // The days a session's replies are on, as weights: Hermes counts tokens per session and
+    // model, not per reply.
+    const days = new Map(); // session -> Map(day -> { n, last })
+    for (const r of rows.replies) {
+      if (!Number.isFinite(r.ts)) continue;
+      const ts = r.ts > 1e11 ? r.ts : r.ts * 1000; // seconds, with milliseconds as a fraction
+      const d = localParts(ts).d;
+      let m = days.get(r.session_id);
+      if (!m) days.set(r.session_id, m = new Map());
+      const x = m.get(d) ?? { n: 0, last: ts };
+      x.n++;
+      if (ts > x.last) x.last = ts;
+      m.set(d, x);
+    }
+    const sessions = new Map();
+    for (const r of rows.usage) {
+      const id = text(r.session_id);
+      if (!id || !Number.isFinite(r.last_seen)) continue;
+      const lastSeen = r.last_seen * 1000;
+      const firstSeen = Number.isFinite(r.first_seen) ? r.first_seen * 1000 : lastSeen;
+      const cost = num(r.actual_cost_usd) || num(r.estimated_cost_usd) || null;
+      const total = {
+        in: num(r.input_tokens), out: num(r.output_tokens), cr: num(r.cache_read_tokens), cw: num(r.cache_write_tokens),
+        calls: Math.max(1, Math.round(num(r.api_call_count))),
+      };
+      if (!total.in && !total.out && !total.cr && !total.cw && cost === null) continue;
+      let s = sessions.get(id);
+      if (!s) {
+        const m = meta.get(id) ?? {};
+        s = { id, parent: m.parent ?? null, title: m.title ?? null, dir: m.dir ?? '/', messages: [], models: new Map() };
+        sessions.set(id, s);
+      }
+      // A row spanning days (a session left open) is split over them by its replies, keeping its
+      // totals: a day already kept in history never takes another day's usage.
+      const span = [...(days.get(id) ?? [])]
+        .filter(([d]) => d >= localParts(firstSeen).d && d <= localParts(lastSeen).d)
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      if (!span.length) span.push([localParts(lastSeen).d, { n: 1, last: lastSeen }]);
+      const weight = span.reduce((a, [, x]) => a + x.n, 0) || span.length;
+      const taken = { in: 0, out: 0, cr: 0, cw: 0, calls: 0, cost: 0 };
+      span.forEach(([, x], i) => {
+        const last = i === span.length - 1;
+        const share = last ? 1 : x.n / weight;
+        const m = { ts: x.last, model: text(r.model) ?? 'unknown', sub: false, dir: s.dir, count: 0, in: 0, out: 0, cr: 0, cw: 0, cost: null };
+        for (const k of ['in', 'out', 'cr', 'cw', 'calls']) {
+          const part = last ? total[k] - taken[k] : Math.round(total[k] * share);
+          taken[k] += part;
+          if (k === 'calls') m.count = part; else m[k] = part;
+        }
+        if (cost !== null) m.cost = round6(last ? cost - taken.cost : cost * share);
+        taken.cost += m.cost ?? 0;
+        if (!tokSum(m) && m.cost === null) return;
+        s.messages.push(m);
+        used(s.models, m, m.cost);
+      });
     }
     return { sessions, source: { ...source, box: null, files: 1, bytes: stat.size } };
   } catch (e) {
@@ -1589,7 +1815,7 @@ function copilotReading(points, now, stateDir = null) {
   return { at: q.ts, unlimited: q.unlimited, resets: q.resets, start: q.resets === null ? null : monthBefore(q.resets), pct, entitlement: q.entitlement, ...(q.free && { free: q.free }) };
 }
 
-function finish(col, sources, home, now, evals = null, cpCache = [], openCode = new Map()) {
+function finish(col, sources, home, now, evals = null, cpCache = [], usage = {}) {
   const today = localParts(now).d;
   const hourlyFrom = dayShift(today, -(HOURLY_DAYS - 1));
   const wt = herdrWorktrees(home);
@@ -1919,20 +2145,22 @@ function finish(col, sources, home, now, evals = null, cpCache = [], openCode = 
 
   // A reply counts in its own folder. Its daily session counts in the root's folder at that
   // time, even if only a child replied. Biggest sessions shows the root's current folder.
-  const openCodeDirs = new Set();
-  for (const s of openCode.values()) {
-    if (s.dir) openCodeDirs.add(s.dir);
+  const openCode = usage.opencode ?? new Map();
+  const usageDirs = new Set();
+  for (const sessions of Object.values(usage)) for (const s of sessions?.values() ?? []) {
+    if (s.dir) usageDirs.add(s.dir);
     for (const move of s.locations ?? []) {
-      openCodeDirs.add(move.dir);
-      if (move.previous) openCodeDirs.add(move.previous);
+      usageDirs.add(move.dir);
+      if (move.previous) usageDirs.add(move.previous);
     }
-    for (const m of s.messages) openCodeDirs.add(m.dir);
+    for (const m of s.messages) usageDirs.add(m.dir);
   }
-  // OpenCode folders can identify its own worktrees without changing any quota's project split.
-  const mapOpenCode = openCodeDirs.size ? projectMapper([...raws, ...Array.from(openCodeDirs, path => ({ path, where: 'host' }))], wt) : mapProject;
+  // A usage-only agent's folders can identify its own worktrees without changing any quota's
+  // project split.
+  const mapUsage = usageDirs.size ? projectMapper([...raws, ...Array.from(usageDirs, path => ({ path, where: 'host' }))], wt) : mapProject;
   const ocBases = new Map(), ocTops = new Map();
   const ocBase = dir => {
-    if (!ocBases.has(dir)) ocBases.set(dir, from({ agent: 'opencode', where: 'host', box: null, project: mapOpenCode(dir) }, dir));
+    if (!ocBases.has(dir)) ocBases.set(dir, from({ agent: 'opencode', where: 'host', box: null, project: mapUsage(dir) }, dir));
     return ocBases.get(dir);
   };
   for (const s of openCode.values()) {
@@ -1963,6 +2191,39 @@ function finish(col, sources, home, now, evals = null, cpCache = [], openCode = 
     tops.push({ ...top, cost: top.cost === null ? null : round6(top.cost), model: dominantModel(use),
       sub: top.tok ? Math.round(subTok / top.tok * 1e4) / 1e4 : 0, models: useOut(use) });
   }
+
+  // oh-my-pi and Hermes: a session keeps the one folder its replies ran in, so a reply's row and
+  // its session's daily count land in it, and its biggest-session row too.
+  const usageOnly = (agent, sessions) => {
+    if (!sessions?.size) return;
+    const bases = new Map();
+    const baseOf = (dir) => {
+      if (!bases.has(dir)) bases.set(dir, from({ agent, where: 'host', box: null, project: mapUsage(dir) }, dir));
+      return bases.get(dir);
+    };
+    for (const s of sessions.values()) {
+      if (!s.messages.length) continue;
+      const fallback = dominantModel(s.models);
+      const top = { ...baseOf(s.dir || '/'), title: s.title ?? null, sessionId: s.id, n: 0, first: Infinity, last: -Infinity, tok: 0, subTok: 0, cost: null, use: new Map() };
+      for (const m of s.messages) {
+        m.model ??= fallback;
+        add(baseOf(m.dir || '/'), m, m.cost, s.id, baseOf(s.dir || '/'));
+        const tok = tokSum(m);
+        top.n += m.count ?? 1;
+        top.tok += tok;
+        if (m.sub) top.subTok += tok;
+        if (m.cost !== null) top.cost = (top.cost ?? 0) + m.cost;
+        top.first = Math.min(top.first, m.ts);
+        top.last = Math.max(top.last, m.ts);
+        used(top.use, m, m.cost);
+      }
+      const { use, subTok, ...rest } = top;
+      tops.push({ ...rest, cost: top.cost === null ? null : round6(top.cost), model: dominantModel(use),
+        sub: top.tok ? Math.round(subTok / top.tok * 1e4) / 1e4 : 0, models: useOut(use) });
+    }
+  };
+  usageOnly('omp', usage.omp);
+  usageOnly('hermes', usage.hermes);
 
   // --- Plugin evals: a run is a session of its project, at its end, marked where 'eval'. With its
   // trace's tokens, a row a model and its turns on the costliest; without, its cost alone, on the
@@ -2515,7 +2776,7 @@ function cmp(a, b) {
   return 0;
 }
 
-const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-opencode] [--docker-timeout <ms>] [--pretty] [--limits]\n`;
+const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-opencode] [--no-omp] [--no-hermes] [--docker-timeout <ms>] [--pretty] [--limits]\n`;
 
 async function main(argv) {
   const t0 = Date.now();
@@ -2587,8 +2848,11 @@ async function main(argv) {
   }
 
   const openCode = on('opencode') ? await readOpenCode(openCodeFile(home, !opt.home)) : null;
+  const omp = on('omp') ? await readOmp(ompFile(home)) : null;
+  const hermes = on('hermes') ? await readHermes(hermesFile(home)) : null;
   const res = finish(col, sources, home, now, on('claude') ? (folders) => readEvals(folders, stateDir) : null,
-    on('copilot') ? readCopilotCache(copilotCacheFile(home, !opt.home)) : [], openCode?.sessions);
+    on('copilot') ? readCopilotCache(copilotCacheFile(home, !opt.home)) : [],
+    { opencode: openCode?.sessions, omp: omp?.sessions, hermes: hermes?.sessions });
   const limits = on('claude') ? claudeLimits(home) : null;
   const codex = res.codexLimits;
   if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
@@ -2639,13 +2903,17 @@ async function main(argv) {
     took: {
       ms: Date.now() - t0,
       via: useRg ? 'rg' : 'node',
-      files: sources.reduce((a, s) => a + s.files.length, openCode?.source.files ?? 0),
-      bytes: sources.reduce((a, s) => a + s.bytes, openCode?.source.bytes ?? 0),
+      files: sources.reduce((a, s) => a + s.files.length,
+        (openCode?.source.files ?? 0) + (omp?.source.files ?? 0) + (hermes?.source.files ?? 0)),
+      bytes: sources.reduce((a, s) => a + s.bytes,
+        (openCode?.source.bytes ?? 0) + (omp?.source.bytes ?? 0) + (hermes?.source.bytes ?? 0)),
       lines: col.lines,
       bad: col.bad,
       sources: [
         ...sources.filter((s) => s.files.length).map((s) => ({ agent: s.agent, where: s.where, box: s.box, files: s.files.length, bytes: s.bytes, ...(s.via ? { via: s.via } : {}) })),
         ...(openCode ? [openCode.source] : []),
+        ...(omp ? [omp.source] : []),
+        ...(hermes ? [hermes.source] : []),
         ...(dk?.entries ?? []),
       ],
       // "ok", "absent" (no docker on PATH), "timeout", or the first line of docker's error
